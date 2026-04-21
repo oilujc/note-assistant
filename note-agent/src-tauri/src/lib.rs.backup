@@ -1,0 +1,544 @@
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::path::{Component, Path, PathBuf};
+use std::process::Child;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager, State};
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceRecord {
+    id: String,
+    name: String,
+    folder_path: String,
+    created_at: u64,
+    updated_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct WorkspaceRegistry {
+    workspaces: Vec<WorkspaceRecord>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EditorState {
+    current_file: Option<String>,
+    open_files: Vec<String>,
+    recent_files: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceJson {
+    id: String,
+    name: String,
+    root_path: String,
+    created_at: u64,
+    updated_at: u64,
+    editor: EditorState,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceSummary {
+    id: String,
+    name: String,
+    folder_path: String,
+    created_at: u64,
+    updated_at: u64,
+    is_valid: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateWorkspaceResult {
+    workspace: WorkspaceSummary,
+    created: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteWorkspaceResult {
+    workspace_id: String,
+    removed_metadata: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceDocumentSummary {
+    name: String,
+    relative_path: String,
+    updated_at: u64,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceDocumentData {
+    relative_path: String,
+    content: String,
+    updated_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveWorkspaceDocumentResult {
+    updated_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateEditorStateResult {
+    updated_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateWorkspaceFolderResult {
+    relative_path: String,
+    updated_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameWorkspaceItemResult {
+    old_path: String,
+    new_path: String,
+    updated_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CopyWorkspaceItemResult {
+    source_path: String,
+    dest_path: String,
+    updated_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteWorkspaceItemResult {
+    relative_path: String,
+    updated_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackendStatus {
+    running: bool,
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+fn backend_config_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Failed to resolve app data directory: {err}"))?;
+
+    fs::create_dir_all(&app_data_dir)
+        .map_err(|err| format!("Failed to create app data directory: {err}"))?;
+
+    Ok(app_data_dir.join("backend-config.json"))
+}
+
+fn ensure_backend_config(app: &AppHandle, settings: &Settings) -> Result<PathBuf, String> {
+    let config_path = backend_config_path(app)?;
+    let backend_config = serde_json::json!({
+        "openrouter_api_key": settings.openrouter_api_key,
+        "openrouter_model": settings.openrouter_model,
+        "agent_prompt": settings.agent_prompt,
+    });
+    let json = serde_json::to_string_pretty(&backend_config)
+        .map_err(|err| format!("Failed to serialize backend config: {err}"))?;
+
+    fs::write(&config_path, json).map_err(|err| format!("Failed to write backend config: {err}"))?;
+
+    Ok(config_path)
+}
+
+fn backend_exe_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let resource_path = app
+        .path()
+        .resource_dir()
+        .map_err(|err| format!("Failed to resolve resource directory: {err}"))?;
+
+    let exe_path = resource_path.join("note-assistant-backend.exe");
+
+    if !exe_path.exists() {
+        return Err("Backend executable not found. Please ensure note-assistant-backend.exe is bundled with the application.".to_string());
+    }
+
+    Ok(exe_path)
+}
+
+struct BackendState {
+    process: Option<Child>,
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+impl Default for BackendState {
+    fn default() -> Self {
+        Self {
+            process: None,
+            host: None,
+            port: None,
+        }
+    }
+}
+
+#[tauri::command]
+async fn start_backend(
+    app: AppHandle,
+    backend_state: State<'_, Mutex<BackendState>>,
+    settings: Settings,
+    host: String,
+    port: u16,
+    workspace: String,
+) -> Result<BackendStatus, String> {
+    {
+        let state = backend_state.lock().map_err(|err| format!("Lock error: {err}"))?;
+        if state.process.is_some() {
+            return Ok(BackendStatus {
+                running: true,
+                host: state.host.clone(),
+                port: state.port,
+            });
+        }
+    }
+
+    let config_path = ensure_backend_config(&app, &settings)?;
+    let exe_path = backend_exe_path(&app)?;
+
+    let mut cmd = std::process::Command::new(&exe_path);
+    cmd.arg("--config").arg(&config_path)
+        .arg("--host").arg(&host)
+        .arg("--port").arg(port.to_string())
+        .arg("--workspace").arg(&workspace);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd.spawn()
+        .map_err(|err| format!("Failed to start backend: {err}"))?;
+
+    {
+        let mut state = backend_state.lock().map_err(|err| format!("Lock error: {err}"))?;
+        state.process = Some(child);
+        state.host = Some(host.clone());
+        state.port = Some(port);
+    }
+
+    Ok(BackendStatus {
+        running: true,
+        host: Some(host),
+        port: Some(port),
+    })
+}
+
+#[tauri::command]
+async fn stop_backend(
+    backend_state: State<'_, Mutex<BackendState>>,
+) -> Result<BackendStatus, String> {
+    let mut state = backend_state.lock().map_err(|err| format!("Lock error: {err}"))?;
+
+    if let Some(mut child) = state.process.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    state.host = None;
+    state.port = None;
+
+    Ok(BackendStatus {
+        running: false,
+        host: None,
+        port: None,
+    })
+}
+
+#[tauri::command]
+async fn get_backend_status(
+    backend_state: State<'_, Mutex<BackendState>>,
+) -> Result<BackendStatus, String> {
+    let (host, port) = {
+        let state = backend_state.lock().map_err(|err| format!("Lock error: {err}"))?;
+        (state.host.clone(), state.port)
+    };
+
+    let running = match (&host, port) {
+        (Some(host), Some(port)) => {
+            let url = format!("http://{}:{}/health", host, port);
+            let client = reqwest::Client::new();
+            match client.get(&url).send().await {
+                Ok(resp) => resp.status().is_success(),
+                Err(_) => false,
+            }
+        }
+        _ => false,
+    };
+
+    if running {
+        Ok(BackendStatus {
+            running: true,
+            host,
+            port,
+        })
+    } else {
+        Ok(BackendStatus {
+            running: false,
+            host: None,
+            port: None,
+        })
+    }
+}
+
+#[tauri::command]
+fn rename_workspace_item(
+    app: AppHandle,
+    workspace_id: String,
+    old_path: String,
+    new_name: String,
+) -> Result<RenameWorkspaceItemResult, String> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err("New name is required.".to_string());
+    }
+
+    let workspace_root = workspace_root_from_id(&app, &workspace_id)?;
+    let old_full_path = resolve_workspace_file_path(&workspace_root, &old_path)?;
+
+    if !old_full_path.exists() {
+        return Err("Item not found.".to_string());
+    }
+
+    let parent = old_full_path.parent().ok_or("Invalid path.")?;
+    let new_relative_path = if parent == workspace_root {
+        trimmed.to_string()
+    } else {
+        let parent_rel = parent.strip_prefix(workspace_root)
+            .map_err(|_| "Failed to get parent path.")?;
+        format!("{}/{}", parent_rel.to_string_lossy().replace('\\', "/"), trimmed)
+    };
+
+    let new_full_path = resolve_workspace_file_path(&workspace_root, &new_relative_path)?;
+
+    if new_full_path.exists() {
+        return Err("An item with the new name already exists.".to_string());
+    }
+
+    fs::rename(&old_full_path, &new_full_path)
+        .map_err(|err| format!("Failed to rename: {err}"))?;
+
+    let updated_at = now_millis();
+    touch_workspace_updated(&app, &workspace_id, updated_at)?;
+
+    let mut workspace_json = load_workspace_json(&workspace_root)?;
+    workspace_json.updated_at = updated_at;
+
+    if let Some(ref mut current_file) = workspace_json.editor.current_file {
+        if *current_file == old_path {
+            *current_file = new_relative_path.clone();
+        }
+    }
+
+    workspace_json.editor.open_files = workspace_json.editor.open_files
+        .iter()
+        .map(|p| if p == &old_path { new_relative_path.clone() } else { p.clone() })
+        .collect();
+
+    workspace_json.editor.recent_files = workspace_json.editor.recent_files
+        .iter()
+        .map(|p| if p == &old_path { new_relative_path.clone() } else { p.clone() })
+        .collect();
+
+    save_workspace_json(&workspace_root, &workspace_json)?;
+
+    Ok(RenameWorkspaceItemResult {
+        old_path,
+        new_path: new_relative_path,
+        updated_at,
+    })
+}
+
+#[tauri::command]
+fn delete_workspace_item(
+    app: AppHandle,
+    workspace_id: String,
+    relative_path: String,
+) -> Result<DeleteWorkspaceItemResult, String> {
+    let workspace_root = workspace_root_from_id(&app, &workspace_id)?;
+    let full_path = resolve_workspace_file_path(&workspace_root, &relative_path)?;
+
+    if !full_path.exists() {
+        return Err("Item not found.".to_string());
+    }
+
+    if full_path.is_dir() {
+        fs::remove_dir_all(&full_path)
+            .map_err(|err| format!("Failed to delete folder: {err}"))?;
+    } else {
+        fs::remove_file(&full_path)
+            .map_err(|err| format!("Failed to delete file: {err}"))?;
+    }
+
+    let updated_at = now_millis();
+    touch_workspace_updated(&app, &workspace_id, updated_at)?;
+
+    let mut workspace_json = load_workspace_json(&workspace_root)?;
+    workspace_json.updated_at = updated_at;
+
+    if let Some(ref current_file) = workspace_json.editor.current_file {
+        if current_file == &relative_path {
+            workspace_json.editor.current_file = None;
+        }
+    }
+
+    workspace_json.editor.open_files.retain(|p| p != &relative_path);
+    workspace_json.editor.recent_files.retain(|p| p != &relative_path);
+
+    save_workspace_json(&workspace_root, &workspace_json)?;
+
+    Ok(DeleteWorkspaceItemResult {
+        relative_path,
+        updated_at,
+    })
+}
+
+#[tauri::command]
+fn copy_workspace_item(
+    app: AppHandle,
+    workspace_id: String,
+    source_path: String,
+    dest_path: String,
+) -> Result<CopyWorkspaceItemResult, String> {
+    let workspace_root = workspace_root_from_id(&app, &workspace_id)?;
+    let source_full_path = resolve_workspace_file_path(&workspace_root, &source_path)?;
+    let dest_full_path = resolve_workspace_file_path(&workspace_root, &dest_path)?;
+
+    if !source_full_path.exists() {
+        return Err("Source item not found.".to_string());
+    }
+
+    if dest_full_path.exists() {
+        return Err("Destination already exists.".to_string());
+    }
+
+    if source_full_path.is_dir() {
+        fs::create_dir_all(&dest_full_path)
+            .map_err(|err| format!("Failed to create destination folder: {err}"))?;
+
+        let entries = fs::read_dir(&source_full_path)
+            .map_err(|err| format!("Failed to read source directory: {err}"))?;
+
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("Failed to read directory entry: {err}"))?;
+            let entry_path = entry.path();
+            let file_name = entry_path.file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("Invalid file name.")?;
+            let dest_entry_path = dest_full_path.join(file_name);
+
+            if entry_path.is_dir() {
+                fs::create_dir_all(&dest_entry_path)
+                    .map_err(|err| format!("Failed to create subdirectory: {err}"))?;
+            } else {
+                fs::copy(&entry_path, &dest_entry_path)
+                    .map_err(|err| format!("Failed to copy file: {err}"))?;
+            }
+        }
+    } else {
+        if let Some(parent) = dest_full_path.parent() {
+            if !parent.exists() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("Failed to create parent directory: {err}"))?;
+            }
+        }
+        fs::copy(&source_full_path, &dest_full_path)
+            .map_err(|err| format!("Failed to copy file: {err}"))?;
+    }
+
+    let updated_at = now_millis();
+    touch_workspace_updated(&app, &workspace_id, updated_at)?;
+
+    let mut workspace_json = load_workspace_json(&workspace_root)?;
+    workspace_json.updated_at = updated_at;
+    save_workspace_json(&workspace_root, &workspace_json)?;
+
+    Ok(CopyWorkspaceItemResult {
+        source_path,
+        dest_path,
+        updated_at,
+    })
+}
+
+#[tauri::command]
+fn reveal_in_explorer(
+    app: AppHandle,
+    workspace_id: String,
+    relative_path: String,
+) -> Result<(), String> {
+    let workspace_root = workspace_root_from_id(&app, &workspace_id)?;
+    let full_path = resolve_workspace_file_path(&workspace_root, &relative_path)?;
+
+    if !full_path.exists() {
+        return Err("Item not found.".to_string());
+    }
+
+    tauri_plugin_opener::reveal_in_folder(full_path)
+        .map_err(|err| format!("Failed to open in explorer: {err}"))?;
+
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(Mutex::new(BackendState::default()))
+        .invoke_handler(tauri::generate_handler![
+            list_workspaces,
+            create_workspace,
+            delete_workspace,
+            list_workspace_documents,
+            read_workspace_document,
+            save_workspace_document,
+            create_workspace_document,
+            create_workspace_folder,
+            rename_workspace_item,
+            delete_workspace_item,
+            copy_workspace_item,
+            reveal_in_explorer,
+            update_workspace_editor_state,
+            load_settings,
+            save_settings,
+            start_backend,
+            stop_backend,
+            get_backend_status
+        ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                let backend_state = window.state::<Mutex<BackendState>>();
+                if let Ok(mut state) = backend_state.lock() {
+                    if let Some(mut child) = state.process.take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    state.host = None;
+                    state.port = None;
+                };
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
